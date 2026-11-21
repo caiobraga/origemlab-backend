@@ -368,7 +368,22 @@ export function scoreProjetoEdital(
   // 3) Público
   const publico = String(projeto?.publico_alvo || "ambos");
   let score = 0;
-  if (publico === "pesquisador") {
+  // Público-alvo extraído do edital (leitura dinâmica) tem prioridade sobre as flags do catálogo.
+  const tipos: string[] | null = Array.isArray(edital.publico_alvo?.tipos_proponente) && edital.publico_alvo.tipos_proponente.length
+    ? edital.publico_alvo.tipos_proponente
+    : null;
+  if (tipos && publico !== "ambos") {
+    const aceitos = publico === "pesquisador" ? ["ict_publica", "ict_privada", "sem_vinculo"] : ["empresa", "startup"];
+    if (!tipos.some((t) => aceitos.includes(t))) {
+      return {
+        excluido: true,
+        motivo: publico === "pesquisador" ? "Edital voltado a empresas" : "Edital voltado a pesquisadores/ICTs",
+        categoria: "publico",
+      };
+    }
+    score += 10;
+    motivos.push(publico === "pesquisador" ? "Aceita pesquisadores/ICTs" : "Aceita empresas");
+  } else if (publico === "pesquisador") {
     if (edital.is_researcher === false && edital.is_company === true) {
       return { excluido: true, motivo: "Edital voltado a empresas", categoria: "publico" };
     }

@@ -358,6 +358,14 @@ export function buildRouter(deps: {
     }),
   );
 
+  router.get(
+    "/api/editais/:id/leitura",
+    asyncRoute(async (req, res) => {
+      const out = await deps.app.leituraEdital(req);
+      res.status(out.status).json(out.body);
+    }),
+  );
+
   router.post(
     "/api/edital-chat",
     asyncRoute(async (req, res) => {

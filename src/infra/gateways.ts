@@ -11,9 +11,19 @@ import {
   normalizeProjetoUfs,
   projetoTermVector,
   scoreProjetoEdital,
+  type Uf,
 } from "../lib/projetoEditalMatch.js";
 import { currentMonthKey, FREE_EDITAIS_PER_MONTH } from "../lib/subscriptionEntitlements.js";
 import { syncActiveSubscriptionForUser } from "../lib/stripeSubscriptionSync.js";
+import { montarTextoEdital, type EditalArquivoTexto } from "../lib/editalTexto.js";
+import { perfilFromProfileRow } from "../lib/perfilElegibilidade.js";
+import { MIN_SCORE_INDICACAO, scoreIndicacaoPerfil, type IndicacaoOpts } from "../lib/indicacaoPerfil.js";
+
+export type EditalDocumento = {
+  tabela: "editais_corretos" | "editais";
+  edital: Record<string, any>;
+  arquivos: EditalArquivoTexto[];
+};
 
 export type StripeGateway = {
   hasStripe: boolean;
@@ -165,6 +175,14 @@ export type SupabaseGateway = {
     query: string;
     maxChunks?: number;
   }): Promise<{ editalSummary: string; excerpts: string[] }>;
+  /** Edital + texto integral dos PDFs (remontado dos chunks em `documents`). */
+  fetchEditalDocumento(editalId: string): Promise<EditalDocumento | null>;
+  saveEditalLeitura(input: {
+    editalId: string;
+    tabela: "editais_corretos" | "editais";
+    leitura: Record<string, unknown>;
+    publicoAlvo: Record<string, unknown> | null;
+  }): Promise<void>;
   getEditalCatalogUsage(userId: string): Promise<{ used: number; accessedIds: string[] }>;
   getEditalCatalogUsageCount(userId: string): Promise<number>;
   getPublicCatalogStats(): Promise<{
@@ -189,25 +207,10 @@ function createServiceSupabase(config: AppConfig): SupabaseClient | null {
   return createServerSupabaseClient(url, key);
 }
 
-const INDICACAO_AREA_TERMS: Record<string, string[]> = {
-  tech: ["tecnologia", "tecnológico", "inovação", "software", "digital", "ti", "robótica", "ia", "inteligência artificial"],
-  health: ["saúde", "health", "medicina", "biotecnologia", "farmácia"],
-  agro: ["agro", "agronegócio", "agricultura", "rural", "agrícola", "alimentos"],
-  energy: ["energia", "energético", "sustentável", "renovável", "bioenergia"],
-  bio: ["bio", "biotecnologia", "biologia", "genética"],
-};
-
 /** `projetos.abrangencia_ufs`: null = nacional / sem restrição de UF. */
 function projetoUfsColumn(v: unknown): string[] | null {
   const ufs = normalizeProjetoUfs(v);
   return ufs.length ? ufs : null;
-}
-
-function normalizeIndicacaoText(v: unknown): string {
-  return String(v ?? "")
-    .normalize("NFD")
-    .replace(/[\u0300-\u036f]/g, "")
-    .toLowerCase();
 }
 
 const EDITAL_USAGE_METRIC = "edital_catalog_views";
@@ -311,79 +314,18 @@ export function editalIndicacaoDeadline(row: any): Date | null {
   return parseIndicacaoDate(row.data_encerramento);
 }
 
-function scoreIndicacao(profile: any, edital: any): { score: number; motivos: string[] } {
-  const motivos: string[] = [];
-  let score = 10;
-
-  const rawType = String(profile?.user_type || "pesquisador");
-  const userType =
-    rawType === "pessoa-empresa" || rawType === "ambos" ? "consultor" : rawType;
-
-  if (userType === "pesquisador") {
-    if (edital.is_researcher === true) {
-      score += 45;
-      motivos.push("Elegível para pesquisadores/ICTs");
-    } else if (edital.is_researcher === false) {
-      score -= 50;
-      motivos.push("Não parece voltado a pesquisadores");
-    }
-  } else if (userType === "consultor") {
-    if (edital.is_company === true) {
-      score += 45;
-      motivos.push("Elegível para empresas/startups");
-    } else if (edital.is_company === false) {
-      score -= 50;
-      motivos.push("Não parece voltado a empresas");
-    }
-  } else {
-    if (edital.is_researcher === true || edital.is_company === true) {
-      score += 35;
-      motivos.push("Compatível com seu tipo de perfil");
-    }
+/** UF de um endereço livre ("… Vitória - ES, 29000-000"): última sigla de UF em maiúsculas. */
+function ufFromEndereco(v: unknown): Uf | null {
+  const m = String(v ?? "").match(/\b[A-Z]{2}\b/g) || [];
+  for (let i = m.length - 1; i >= 0; i--) {
+    const uf = normalizeProjetoUfs([m[i]])[0];
+    if (uf) return uf;
   }
-
-  const profileArea = String(profile?.area || "").trim();
-  if (profileArea) {
-    const terms = INDICACAO_AREA_TERMS[profileArea] || [profileArea];
-    const haystack = normalizeIndicacaoText(
-      [edital.area, edital.titulo, edital.descricao, edital.sobre_programa, edital.criterios_elegibilidade].join(" "),
-    );
-    const matched = terms.find((t) => haystack.includes(normalizeIndicacaoText(t)));
-    if (matched) {
-      score += 25;
-      motivos.push("Área alinhada ao seu perfil");
-    }
-  }
-
-  const deadline = editalIndicacaoDeadline(edital);
-  if (deadline) {
-    const today = new Date();
-    today.setHours(0, 0, 0, 0);
-    const end = new Date(deadline);
-    end.setHours(23, 59, 59, 999);
-    if (end.getTime() >= today.getTime()) {
-      score += 15;
-      motivos.push("Prazo ainda aberto");
-    } else {
-      score -= 35;
-      motivos.push("Prazo possivelmente encerrado");
-    }
-  } else {
-    score += 5;
-    motivos.push("Prazo não identificado automaticamente");
-  }
-
-  if (edital.valor_projeto || edital.valor) {
-    score += 5;
-    motivos.push("Possui informação de valor/financiamento");
-  }
-  if (edital.sobre_programa || edital.criterios_elegibilidade) score += 5;
-
-  const finalScore = Math.max(0, Math.min(100, Math.round(score)));
-  return { score: finalScore, motivos: [...new Set(motivos)].slice(0, 5) };
+  return null;
 }
 
-async function refreshMyIndicacoesFallback(
+/** Recalcula `edital_indicacoes` do usuário (ou do workspace de empresa) a partir do perfil de elegibilidade. */
+async function refreshIndicacoesPorPerfil(
   supabase: SupabaseClient,
   userId: string,
   limit: number,
@@ -391,14 +333,14 @@ async function refreshMyIndicacoesFallback(
 ): Promise<number> {
   const { data: profile, error: profileError } = await supabase
     .from("profiles")
-    .select("user_id,user_type,area,curriculum_data")
+    .select("*")
     .eq("user_id", userId)
     .maybeSingle();
   if (profileError) throw new Error(profileError.message);
+  const perfil = perfilFromProfileRow(profile);
 
-  let scoringProfile: Record<string, unknown> = profile || { user_type: "pesquisador" };
   const scopedEmpresaId = empresaId ? String(empresaId).trim() : "";
-
+  let opts: Omit<IndicacaoOpts, "deadline"> = { escopo: "pessoa" };
   if (scopedEmpresaId) {
     const { data: empresa, error: empresaError } = await supabase
       .from("empresas")
@@ -409,49 +351,54 @@ async function refreshMyIndicacoesFallback(
     if (empresaError) throw new Error(empresaError.message);
     if (!empresa) throw new Error("empresa_id inválido ou sem permissão");
     const dados = empresa.dados && typeof empresa.dados === "object" ? (empresa.dados as Record<string, unknown>) : {};
-    scoringProfile = {
-      user_type: "consultor",
-      area: empresa.area || profile?.area || "",
-      curriculum_data: {
-        resumo: dados.descricao || empresa.razao_social || "",
-      },
+    opts = {
+      escopo: "empresa",
+      uf: ufFromEndereco(dados.endereco) ?? perfil.uf,
+      proponenteEmpresa: /startup/i.test(String(dados.porte ?? "")) ? "startup" : "empresa",
     };
   }
 
-  const { data: editais, error: editaisError } = await supabase
-    .from("editais_corretos")
-    .select(
-      "id,numero,titulo,descricao,data_encerramento,status,valor,valor_projeto,prazo_inscricao,area,orgao,fonte,link,is_researcher,is_company,sobre_programa,criterios_elegibilidade,timeline_estimada,validado_em,criado_em,atualizado_em",
-    )
-    .order("validado_em", { ascending: false })
-    .limit(500);
+  const cols =
+    "id,numero,titulo,descricao,data_encerramento,status,valor,valor_projeto,prazo_inscricao,area,orgao,fonte,link,localizacao,is_researcher,is_company,sobre_programa,criterios_elegibilidade,timeline_estimada,validado_em,criado_em,atualizado_em";
+  const fetchEditais = (select: string) =>
+    supabase.from("editais_corretos").select(select).order("validado_em", { ascending: false }).range(0, 999);
+  let { data: editais, error: editaisError } = await fetchEditais(`${cols},publico_alvo`);
+  // Antes de sql/20261121_perfil_elegibilidade_leitura_dinamica.sql a coluna não existe.
+  if (editaisError && /publico_alvo/.test(editaisError.message)) ({ data: editais, error: editaisError } = await fetchEditais(cols));
   if (editaisError) throw new Error(editaisError.message);
 
-  const ranked = (editais || [])
-    .map((edital: any) => {
-      const scored = scoreIndicacao(scoringProfile, edital);
-      return { edital, ...scored };
-    })
-    .filter((x) => x.score >= 25)
-    .sort((a, b) => b.score - a.score)
-    .slice(0, Math.max(1, Math.min(50, limit)));
+  type Ranked = { edital: any; score: number; motivos: string[]; alertas: string[] };
+  const ranked: Ranked[] = [];
+  for (const edital of (editais as any[]) || []) {
+    const r = scoreIndicacaoPerfil(perfil, edital, { ...opts, deadline: editalIndicacaoDeadline(edital) });
+    if (r.excluido || r.score < MIN_SCORE_INDICACAO) continue;
+    ranked.push({ edital, score: r.score, motivos: r.motivos, alertas: r.alertas });
+  }
+  ranked.sort((x, y) => y.score - x.score);
+  const top = dedupeMatchesByTitulo(ranked).slice(0, Math.max(1, Math.min(50, limit)));
 
   let del = supabase.from("edital_indicacoes").delete().eq("user_id", userId);
   del = scopedEmpresaId ? del.eq("empresa_id", scopedEmpresaId) : del.is("empresa_id", null);
   const { error: deleteError } = await del;
   if (deleteError) throw new Error(deleteError.message);
+  if (!top.length) return 0;
 
-  if (!ranked.length) return 0;
-
-  const rows = ranked.map((x) => ({
+  const geradoEm = new Date().toISOString();
+  const rows = top.map((x) => ({
     user_id: userId,
     empresa_id: scopedEmpresaId || null,
     edital_id: x.edital.id,
     score: x.score,
     motivos: x.motivos,
-    gerado_em: new Date().toISOString(),
+    alertas: x.alertas,
+    gerado_em: geradoEm,
   }));
-  const { error: insertError } = await supabase.from("edital_indicacoes").insert(rows);
+  let { error: insertError } = await supabase.from("edital_indicacoes").insert(rows);
+  if (insertError && /alertas/.test(insertError.message)) {
+    ({ error: insertError } = await supabase
+      .from("edital_indicacoes")
+      .insert(rows.map(({ alertas: _a, ...r }) => r)));
+  }
   if (insertError) throw new Error(insertError.message);
   return rows.length;
 }
@@ -1065,18 +1012,9 @@ export function buildGateways(config: AppConfig): { stripe: StripeGateway; supab
         const owned = await this.getEmpresaForUser(userId, scoped);
         if (!owned) throw new Error("empresa_id inválido ou sem permissão");
       }
-      const rpcArgs: Record<string, unknown> = { p_user_id: userId, p_limit: limit };
-      if (scoped) rpcArgs.p_empresa_id = scoped;
-      const { data, error } = await supabase.rpc("refresh_my_indicacoes", rpcArgs as any);
-      if (error) {
-        const msg = String(error.message || "");
-        if (/refresh_my_indicacoes|schema cache|function .*not found|could not find the function|p_empresa_id/i.test(msg)) {
-          console.warn(`[indicacoes] RPC refresh_my_indicacoes ausente/incompatível; usando fallback local. (${msg})`);
-          return refreshMyIndicacoesFallback(supabase, userId, limit, scoped || null);
-        }
-        throw new Error(error.message);
-      }
-      return typeof data === "number" ? data : Number(data ?? 0);
+      // O cálculo usa o perfil de elegibilidade + publico_alvo dos editais (lib/indicacaoPerfil.ts).
+      // A RPC SQL refresh_my_indicacoes ficou obsoleta (só olhava user_type e área).
+      return refreshIndicacoesPorPerfil(supabase, userId, limit, scoped || null);
     },
 
     async fetchMyIndicacoes(userId, limit, empresaId) {
@@ -1084,13 +1022,24 @@ export function buildGateways(config: AppConfig): { stripe: StripeGateway; supab
       const scoped = empresaId ? String(empresaId).trim() : "";
       let q = supabase
         .from("edital_indicacoes")
-        .select("edital_id,empresa_id,score,motivos,gerado_em")
+        .select("edital_id,empresa_id,score,motivos,alertas,gerado_em")
         .eq("user_id", userId)
         .order("score", { ascending: false })
         .order("gerado_em", { ascending: false })
         .limit(limit);
       q = scoped ? q.eq("empresa_id", scoped) : q.is("empresa_id", null);
-      const { data, error } = await q;
+      let { data, error } = await q;
+      if (error && /alertas/.test(error.message)) {
+        let q2 = supabase
+          .from("edital_indicacoes")
+          .select("edital_id,empresa_id,score,motivos,gerado_em")
+          .eq("user_id", userId)
+          .order("score", { ascending: false })
+          .order("gerado_em", { ascending: false })
+          .limit(limit);
+        q2 = scoped ? q2.eq("empresa_id", scoped) : q2.is("empresa_id", null);
+        ({ data, error } = (await q2) as any);
+      }
       if (error) throw new Error(error.message);
       const rows = data || [];
       const ids = [...new Set(rows.map((r: any) => String(r.edital_id || "").trim()).filter(Boolean))];
@@ -1325,8 +1274,9 @@ export function buildGateways(config: AppConfig): { stripe: StripeGateway; supab
           .select(select)
           .order("validado_em", { ascending: false })
           .range(0, 499);
-      let { data: editais, error } = await fetchEditais(`${cols},perfil_execucao`);
-      // Antes de aplicar sql/20261110_editais_perfil_execucao.sql a coluna não existe: segue sem ela.
+      let { data: editais, error } = await fetchEditais(`${cols},perfil_execucao,publico_alvo`);
+      // Antes das migrations 20261110 (perfil_execucao) / 20261121 (publico_alvo) as colunas não existem.
+      if (error && /publico_alvo/.test(error.message)) ({ data: editais, error } = await fetchEditais(`${cols},perfil_execucao`));
       if (error && /perfil_execucao/.test(error.message)) ({ data: editais, error } = await fetchEditais(cols));
       if (error) throw new Error(error.message);
 
@@ -1358,7 +1308,7 @@ export function buildGateways(config: AppConfig): { stripe: StripeGateway; supab
           ocultos.tema += 1;
           continue;
         }
-        const { perfil_execucao: _perfil, ...rest } = edital;
+        const { perfil_execucao: _perfil, publico_alvo: _publico, ...rest } = edital;
         ranked.push({ score: r.score, motivos: r.motivos, alertas: r.alertas, abrangencia: r.abrangencia, edital: rest });
       }
       ranked.sort((a, b) => b.score - a.score);
@@ -1527,6 +1477,66 @@ export function buildGateways(config: AppConfig): { stripe: StripeGateway; supab
       const excerpts = pool.slice(0, maxChunks).map((x) => x.content.slice(0, 1800));
 
       return { editalSummary, excerpts };
+    },
+
+    async fetchEditalDocumento(editalId) {
+      if (!supabase) throw new Error("Servidor sem SUPABASE_SERVICE_ROLE_KEY.");
+      const id = String(editalId || "").trim();
+      if (!id) return null;
+      const base =
+        "id,numero,titulo,fonte,orgao,link,descricao,sobre_programa,criterios_elegibilidade,valor,valor_projeto,prazo_inscricao,data_encerramento,localizacao,vagas,timeline_estimada";
+      const load = async (tabela: "editais_corretos" | "editais") => {
+        let { data, error } = await supabase
+          .from(tabela)
+          .select(`${base},leitura_dinamica,publico_alvo`)
+          .eq("id", id)
+          .maybeSingle();
+        // Antes de sql/20261121_perfil_elegibilidade_leitura_dinamica.sql as colunas não existem.
+        if (error && /leitura_dinamica|publico_alvo/.test(error.message)) {
+          ({ data, error } = await supabase.from(tabela).select(base).eq("id", id).maybeSingle());
+        }
+        if (error) throw new Error(error.message);
+        return data as Record<string, any> | null;
+      };
+      let tabela: "editais_corretos" | "editais" = "editais_corretos";
+      let edital = await load(tabela);
+      if (!edital) {
+        tabela = "editais";
+        edital = await load(tabela);
+      }
+      if (!edital) return null;
+
+      const rows: any[] = [];
+      for (let offset = 0; ; offset += 1000) {
+        const { data, error } = await supabase
+          .from("documents")
+          .select("content,metadata")
+          .eq("metadata->>edital_id", id)
+          .not("content", "is", null)
+          .order("id", { ascending: true })
+          .range(offset, offset + 999);
+        if (error) throw new Error(error.message);
+        rows.push(...(data || []));
+        if (!data || data.length < 1000) break;
+      }
+
+      const nomes = new Map<string, string>();
+      const { data: pdfs } = await supabase.from("edital_pdfs").select("id,nome_arquivo").eq("edital_id", id);
+      for (const p of (pdfs as any[]) || []) {
+        if (p?.id && p?.nome_arquivo) nomes.set(String(p.id), String(p.nome_arquivo));
+      }
+      return { tabela, edital, arquivos: montarTextoEdital(rows, nomes) };
+    },
+
+    async saveEditalLeitura({ editalId, tabela, leitura, publicoAlvo }) {
+      if (!supabase) throw new Error("Servidor sem SUPABASE_SERVICE_ROLE_KEY.");
+      const patch = { leitura_dinamica: leitura, publico_alvo: publicoAlvo };
+      const { error } = await supabase.from(tabela).update(patch).eq("id", editalId);
+      if (error) throw new Error(error.message);
+      // editais_corretos e editais compartilham o id: mantém o bruto em dia (ignora se não existir).
+      if (tabela === "editais_corretos") {
+        await supabase.from("editais").update(patch).eq("id", editalId);
+      }
     },
 
     async getEditalCatalogUsage(userId) {

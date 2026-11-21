@@ -3,6 +3,8 @@ import type { AppConfig } from "../config.js";
 import type { SupabaseGateway } from "../infra/gateways.js";
 import type { AuthUseCases } from "./auth.js";
 import { handleEditalChat } from "./editalChat.js";
+import { obterLeituraDinamica } from "./editalLeitura.js";
+import { camposFaltando, perfilFromProfileRow } from "../lib/perfilElegibilidade.js";
 import {
   FREE_EDITAIS_PER_MONTH,
 } from "../lib/subscriptionEntitlements.js";
@@ -42,6 +44,8 @@ export type AppDataUseCases = {
   patchProfile(req: Request): Promise<{ status: number; body: any }>;
   referralStats(req: Request): Promise<{ status: number; body: any }>;
   editalChat(req: Request): Promise<{ status: number; body: any }>;
+  /** Leitura dinâmica (principais pontos) do edital — cache em leitura_dinamica, gera sob demanda. */
+  leituraEdital(req: Request): Promise<{ status: number; body: any }>;
   publicCatalogStats(): Promise<{ status: number; body: any }>;
   listEmpresas(req: Request): Promise<{ status: number; body: any }>;
   getEmpresa(req: Request): Promise<{ status: number; body: any }>;
@@ -245,6 +249,10 @@ export function buildAppDataUseCases(deps: {
       if (userType === "consultor" && !empresaId) {
         return { status: 400, body: { error: "empresa_id obrigatório para consultor" } };
       }
+      const faltando = camposFaltando(perfilFromProfileRow(loaded.ctx.profile));
+      if (faltando.length) {
+        return { status: 200, body: { refreshed: 0, perfil_incompleto: true, faltando } };
+      }
       try {
         const n = await deps.supabase.refreshMyIndicacoes(
           loaded.ctx.userId,
@@ -267,6 +275,11 @@ export function buildAppDataUseCases(deps: {
       const userType = normalizeUserType(loaded.ctx.profile?.user_type);
       if (userType === "consultor" && !empresaId) {
         return { status: 400, body: { error: "empresa_id obrigatório para consultor" } };
+      }
+      // Indicações dependem do perfil de elegibilidade: sem ele, não mostra (nem as antigas).
+      const faltando = camposFaltando(perfilFromProfileRow(loaded.ctx.profile));
+      if (faltando.length) {
+        return { status: 200, body: { rows: [], perfil_incompleto: true, faltando } };
       }
       try {
         const rows = await deps.supabase.fetchMyIndicacoes(
@@ -315,9 +328,24 @@ export function buildAppDataUseCases(deps: {
       const loaded = await requireProSubscription(req, guardDeps, "edital_chat");
       if (!loaded.ok) return { status: loaded.status, body: loaded.body };
       try {
-        return await handleEditalChat(req, deps);
+        return await handleEditalChat(req, { ...deps, profile: loaded.ctx.profile });
       } catch (e) {
         return aiErrorResponse(e, "appData.editalChat", 502);
+      }
+    },
+
+    async leituraEdital(req) {
+      const loaded = await loadSubscriptionContext(req, guardDeps);
+      if (!loaded.ok) return { status: loaded.status, body: loaded.body };
+      const id = String(req.params.id || "").trim();
+      if (!id) return { status: 400, body: { error: "id inválido" } };
+      // Regerar (custa uma chamada de IA) só para admin.
+      const force = String(req.query.force || "") === "1" && loaded.ctx.profile?.is_admin === true;
+      try {
+        const leitura = await obterLeituraDinamica(deps.supabase, id, { force });
+        return leitura ? { status: 200, body: { leitura } } : { status: 404, body: { error: "Não encontrado" } };
+      } catch (e) {
+        return aiErrorResponse(e, "appData.leituraEdital", 502);
       }
     },
 

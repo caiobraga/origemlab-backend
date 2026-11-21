@@ -77,6 +77,25 @@ export async function openRouterChat(
   options: OpenRouterChatOptions = {},
   config?: Partial<OpenRouterConfig>,
 ): Promise<string> {
+  const out = await openRouterChatMessages([{ role: "user", content: prompt }], options, config);
+  return out.content;
+}
+
+export type ChatMessageInput = { role: "system" | "user" | "assistant"; content: string };
+
+export type OpenRouterChatResult = {
+  content: string;
+  model: string;
+  usage: { promptTokens: number; completionTokens: number; cachedTokens: number } | null;
+  finishReason: string | null;
+};
+
+/** Chat com mensagens (system/histórico) e, opcionalmente, saída JSON. */
+export async function openRouterChatMessages(
+  messages: ChatMessageInput[],
+  options: OpenRouterChatOptions & { json?: boolean } = {},
+  config?: Partial<OpenRouterConfig>,
+): Promise<OpenRouterChatResult> {
   const cfg = loadOpenRouterConfig(config);
   const timeoutMs = options.timeoutMs ?? cfg.timeoutMs;
   const model = options.model ?? cfg.chatModel;
@@ -88,9 +107,11 @@ export async function openRouterChat(
       headers: buildHeaders(cfg),
       body: JSON.stringify({
         model,
-        messages: [{ role: "user", content: prompt }],
+        messages,
         temperature: options.temperature ?? 0.2,
         max_tokens: options.maxTokens ?? 700,
+        ...(options.json ? { response_format: { type: "json_object" } } : {}),
+        usage: { include: true },
       }),
       signal: controller.signal,
     });
@@ -99,9 +120,27 @@ export async function openRouterChat(
       throw new Error(`OpenRouter chat ${res.status}: ${text.slice(0, 800)}`);
     }
     const json = JSON.parse(text) as {
-      choices?: Array<{ message?: { content?: string } }>;
+      model?: string;
+      choices?: Array<{ message?: { content?: string }; finish_reason?: string }>;
+      usage?: {
+        prompt_tokens?: number;
+        completion_tokens?: number;
+        prompt_tokens_details?: { cached_tokens?: number };
+      };
     };
-    return String(json.choices?.[0]?.message?.content || "").trim();
+    const u = json.usage;
+    return {
+      content: String(json.choices?.[0]?.message?.content || "").trim(),
+      model: String(json.model || model),
+      usage: u
+        ? {
+            promptTokens: Number(u.prompt_tokens) || 0,
+            completionTokens: Number(u.completion_tokens) || 0,
+            cachedTokens: Number(u.prompt_tokens_details?.cached_tokens) || 0,
+          }
+        : null,
+      finishReason: json.choices?.[0]?.finish_reason ?? null,
+    };
   } catch (e) {
     const name = e instanceof Error ? e.name : "";
     if (name === "AbortError") {
