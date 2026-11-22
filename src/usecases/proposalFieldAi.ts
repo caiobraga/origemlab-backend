@@ -7,6 +7,7 @@ import type { AuthUseCases } from "./auth.js";
 import { requireProSubscription } from "./subscriptionGuard.js";
 import { aiErrorResponse } from "../http/errors.js";
 import { flattenProjetoForPrompt } from "./gerarPropostaFromProjeto.js";
+import { perfilFromProfileRow, perfilParaPrompt } from "../lib/perfilElegibilidade.js";
 
 export type ProposalFieldAiUseCases = {
   generateFieldText(req: Request): Promise<{ status: number; body: any }>;
@@ -113,17 +114,25 @@ function deduplicateRepeatedText(text: string): string {
     uniqueParas.push(p);
   }
 
-  const joined = uniqueParas.join("\n\n");
-  const sentences = joined.split(/(?<=[.!?…])\s+/).map((s) => s.trim()).filter(Boolean);
+  // Deduplica frases linha a linha, preservando parágrafos, listas e títulos em markdown.
   const seenSent = new Set<string>();
-  const uniqueSent: string[] = [];
-  for (const s of sentences) {
-    const key = normalizeForDedup(s).slice(0, 220);
-    if (key.length >= 35 && seenSent.has(key)) continue;
-    if (key.length >= 35) seenSent.add(key);
-    uniqueSent.push(s);
+  const outParas: string[] = [];
+  for (const para of uniqueParas) {
+    const outLines: string[] = [];
+    for (const line of para.split("\n")) {
+      const sentences = line.split(/(?<=[.!?…])[ \t]+/).filter((x) => x.trim());
+      const kept: string[] = [];
+      for (const sent of sentences) {
+        const key = normalizeForDedup(sent).slice(0, 220);
+        if (key.length >= 35 && seenSent.has(key)) continue;
+        if (key.length >= 35) seenSent.add(key);
+        kept.push(sent.trim());
+      }
+      if (kept.length) outLines.push(`${line.match(/^\s*/)?.[0] ?? ""}${kept.join(" ")}`);
+    }
+    if (outLines.length) outParas.push(outLines.join("\n"));
   }
-  return uniqueSent.join(" ").trim();
+  return outParas.join("\n\n").trim();
 }
 
 function finalizeFieldText(
@@ -142,7 +151,59 @@ function trimPromptBlock(text: string, max: number): string {
   return `${s.slice(0, max)}\n…`;
 }
 
-type FieldContext = { editalSummary: string; formSummary: string; projetoSummary: string };
+type FieldContext = {
+  editalSummary: string;
+  formSummary: string;
+  projetoSummary: string;
+  perfilSummary: string;
+};
+
+/**
+ * Dados do proponente (perfil de elegibilidade + currículo Lattes importado).
+ * É a base da redação quando a proposta não veio de um projeto.
+ */
+export function proponenteParaPrompt(profile: Record<string, any> | null | undefined): string {
+  if (!profile) return "";
+  const cv = (profile.curriculum_data && typeof profile.curriculum_data === "object"
+    ? profile.curriculum_data
+    : {}) as Record<string, any>;
+  const nome = String(cv.nome || profile.full_name || profile.nome || "").trim();
+
+  const areasDetalhe: string[] = [];
+  for (const a of Array.isArray(cv.areasAtuacaoCnpq) ? cv.areasAtuacaoCnpq : []) {
+    const label = a?.custom
+      ? String(a?.customLabel || "").trim()
+      : [a?.area?.nome, a?.subarea?.nome, a?.especialidade?.nome]
+          .map((x: unknown) => String(x || "").trim())
+          .filter(Boolean)
+          .join(" › ");
+    if (label) areasDetalhe.push(label);
+  }
+  if (!areasDetalhe.length && Array.isArray(cv.areasAtuacao)) {
+    for (const a of cv.areasAtuacao) if (String(a || "").trim()) areasDetalhe.push(String(a).trim());
+  }
+
+  const formacao = (Array.isArray(cv.formacao) ? cv.formacao : [])
+    .map((f: any) =>
+      [f?.nivel, f?.curso, f?.instituicao, f?.emAndamento ? "em andamento" : f?.anoConclusao]
+        .map((x: unknown) => String(x || "").trim())
+        .filter(Boolean)
+        .join(" — "),
+    )
+    .filter(Boolean)
+    .slice(0, 6);
+
+  const resumo = String(cv.resumo || "").trim();
+  const linhas = [
+    nome ? `Nome: ${nome}` : "",
+    perfilParaPrompt(perfilFromProfileRow(profile)),
+    profile.area ? `Área informada no cadastro: ${String(profile.area).trim()}` : "",
+    areasDetalhe.length ? `Áreas de atuação: ${areasDetalhe.slice(0, 8).join("; ")}` : "",
+    formacao.length ? `Formação:\n- ${formacao.join("\n- ")}` : "",
+    resumo ? `Resumo do currículo (Lattes):\n${trimPromptBlock(resumo, 2500)}` : "",
+  ].filter(Boolean);
+  return linhas.join("\n");
+}
 
 function isProjetoOnly(body: FieldBody): boolean {
   return Boolean(body.projeto_id) && !body.edital_id && !body.proposta_id;
@@ -162,6 +223,7 @@ function liveProjetoFromFormData(formData: unknown): Record<string, any> | null 
 async function resolveContext(
   deps: { supabase: SupabaseGateway },
   body: FieldBody,
+  profile: Record<string, any> | null | undefined,
 ): Promise<FieldContext> {
   const ctx = await deps.supabase.fetchAiFieldContext({
     editalId: body.edital_id || undefined,
@@ -183,6 +245,7 @@ async function resolveContext(
     editalSummary: trimPromptBlock(ctx.editalSummary, 2500),
     formSummary: trimPromptBlock(formSummary, 2000),
     projetoSummary: projeto ? trimPromptBlock(flattenProjetoForPrompt(projeto), 9000) : "",
+    perfilSummary: trimPromptBlock(proponenteParaPrompt(profile), 4000),
   };
 }
 
@@ -216,6 +279,11 @@ function buildOriginalTaskPrompt(
         ? `Dados do projeto (base principal — use estes fatos e não invente dados que não estejam aqui):\n${ctx.projetoSummary}`
         : `Dados do projeto de origem desta proposta (base principal — use estes fatos e não invente dados que não estejam aqui):\n${ctx.projetoSummary}`
       : "",
+    ctx.perfilSummary
+      ? ctx.projetoSummary
+        ? `Dados do proponente/coordenador (complementar — use para equipe, experiência e instituição):\n${ctx.perfilSummary}`
+        : `Dados do proponente (base principal — o projeto deve ser coerente com a área, os temas, a formação e a experiência abaixo; não invente dados pessoais, números ou parcerias que não estejam aqui):\n${ctx.perfilSummary}`
+      : "",
     ctx.formSummary
       ? isProjeto
         ? `Contexto do projeto (prioridade — baseie o texto nestes dados):\n${ctx.formSummary}`
@@ -234,7 +302,9 @@ function buildOriginalTaskPrompt(
         ? "Descreva O PROJETO ESPECÍFICO (objetivos, método, resultados esperados, inovação), usando o contexto do projeto como base."
         : ctx.projetoSummary
           ? "Descreva O PROJETO ESPECÍFICO da proposta (objetivos, método, resultados esperados, inovação), usando os dados do projeto e o formulário como base."
-          : "Descreva O PROJETO ESPECÍFICO da proposta (objetivos, método, resultados esperados, inovação), usando o formulário como base.",
+          : ctx.perfilSummary
+            ? "Descreva O PROJETO ESPECÍFICO da proposta (objetivos, método, resultados esperados, inovação), usando o formulário já preenchido e, onde ele estiver vazio, um projeto coerente com o perfil do proponente e com o edital."
+            : "Descreva O PROJETO ESPECÍFICO da proposta (objetivos, método, resultados esperados, inovação), usando o formulário como base.",
       "Não repita a descrição genérica do edital/programa de fomento nem copie trechos do contexto do edital.",
       "Não repita parágrafos, frases ou ideias — cada parágrafo deve trazer informação nova.",
       body.word_limit && body.word_limit >= 400
@@ -355,7 +425,7 @@ export function buildProposalFieldAiUseCases(deps: {
       const parsed = parseFieldBody(req);
       if (!parsed.ok) return { status: 400, body: { error: parsed.error } };
 
-      const ctx = await resolveContext(deps, parsed.body);
+      const ctx = await resolveContext(deps, parsed.body, loaded.ctx.profile);
       const prompt = buildOriginalTaskPrompt(parsed.body, ctx, "generate");
 
       try {
@@ -377,7 +447,7 @@ export function buildProposalFieldAiUseCases(deps: {
         return { status: 400, body: { error: "current_text obrigatório" } };
       }
 
-      const ctx = await resolveContext(deps, parsed.body);
+      const ctx = await resolveContext(deps, parsed.body, loaded.ctx.profile);
       const base = buildOriginalTaskPrompt(parsed.body, ctx, "improve");
       const prompt = [
         base,
@@ -404,7 +474,7 @@ export function buildProposalFieldAiUseCases(deps: {
       const parsed = parseFieldBody(req);
       if (!parsed.ok) return { status: 400, body: { error: parsed.error } };
 
-      const ctx = await resolveContext(deps, parsed.body);
+      const ctx = await resolveContext(deps, parsed.body, loaded.ctx.profile);
       const text = parsed.body.current_text;
 
       const prompt = [
@@ -451,7 +521,7 @@ export function buildProposalFieldAiUseCases(deps: {
       const parsed = parseFieldBody(req);
       if (!parsed.ok) return { status: 400, body: { error: parsed.error } };
 
-      const ctx = await resolveContext(deps, parsed.body);
+      const ctx = await resolveContext(deps, parsed.body, loaded.ctx.profile);
       const currentText = parsed.body.current_text;
       const mode: "generate" | "improve" = currentText ? "improve" : "generate";
       const originalPrompt = buildOriginalTaskPrompt(parsed.body, ctx, mode);
