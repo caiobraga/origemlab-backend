@@ -33,7 +33,7 @@ export type AuthGateway = {
   getEmailFromAccessToken(accessToken: string): Promise<string | null>;
 };
 
-/** Valida exp do JWT Supabase sem chamar a API (fallback se getUser falhar). */
+/** Lê claims do JWT SEM verificar assinatura — só para pré-checagem de exp e email de token já validado. */
 function claimsFromJwtPayload(accessToken: string): { userId: string; email: string | null } | null {
   try {
     const part = accessToken.split(".")[1];
@@ -139,14 +139,23 @@ export function buildSupabaseAuthGateway(config: AppConfig): AuthGateway {
       };
     },
     async getUserIdFromAccessToken(accessToken) {
+      // Token malformado ou expirado: nem consulta o Supabase.
+      if (!userIdFromJwtPayload(accessToken)) return null;
+      // A assinatura SÓ é validada pelo Supabase (getUser). Nunca confiar no payload
+      // decodificado localmente: qualquer um monta um JWT com o `sub` de outra pessoa.
+      let result: Awaited<ReturnType<typeof supabase.auth.getUser>>;
       try {
-        const { data, error } = await supabase.auth.getUser(accessToken);
-        if (data.user?.id) return data.user.id;
-        if (!error) return userIdFromJwtPayload(accessToken);
+        result = await supabase.auth.getUser(accessToken);
       } catch {
-        // rede / timeout — usa payload local
+        throw new Error("supabase_unreachable");
       }
-      return userIdFromJwtPayload(accessToken);
+      const { data, error } = result;
+      if (data.user?.id) return data.user.id;
+      const status = Number((error as { status?: number } | null)?.status ?? 0);
+      if (error && (error.name === "AuthRetryableFetchError" || status === 0 || status >= 500)) {
+        throw new Error("supabase_unreachable");
+      }
+      return null;
     },
     async getEmailFromAccessToken(accessToken) {
       const fromJwt = claimsFromJwtPayload(accessToken)?.email ?? null;

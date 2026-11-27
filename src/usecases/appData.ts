@@ -30,6 +30,43 @@ import {
   TEXTO_COMPLETO_MAX_CHARS,
 } from "./projetoIa.js";
 
+
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+const PROPOSTA_STATUS = new Set(["rascunho", "em_redacao", "revisao", "submetida", "aprovada", "rejeitada"]);
+
+/** Colunas de `propostas` que o dono pode alterar via PATCH /api/propostas/:id. */
+const PROPOSTA_USER_WRITABLE_FIELDS = [
+  "campos_formulario",
+  "observacoes",
+  "progresso",
+  "proxima_etapa",
+  "status",
+  "projeto_id",
+] as const;
+
+/** Colunas de `profiles` que o próprio usuário pode alterar via PATCH /api/profile. */
+const PROFILE_USER_WRITABLE_FIELDS = [
+  "area",
+  "cnpj",
+  "consent_date",
+  "consent_version",
+  "cpf",
+  "curriculum_data",
+  "data_collection_consent",
+  "has_cnpj",
+  "instituicao",
+  "lattes_id",
+  "onboarding_completed",
+  "palavras_chave",
+  "phone",
+  "sexo",
+  "tipo_proponente",
+  "uf",
+  "user_type",
+  "vinculo",
+] as const;
+
 export type AppDataUseCases = {
   listEditais(req: Request): Promise<{ status: number; body: any }>;
   getEdital(req: Request): Promise<{ status: number; body: any }>;
@@ -225,9 +262,38 @@ export function buildAppDataUseCases(deps: {
       if (!loaded.ok) return { status: loaded.status, body: loaded.body };
       const id = String(req.params.id || "").trim();
       if (!id) return { status: 400, body: { error: "id inválido" } };
-      const patch = (req as any).body || {};
-      const row = await deps.supabase.updatePropostaForUser(loaded.ctx.userId, id, patch);
-      return { status: 200, body: { row } };
+      if (!UUID_RE.test(id)) return { status: 404, body: { error: "Proposta não encontrada." } };
+      const body = (req as any).body;
+      if (!body || typeof body !== "object" || Array.isArray(body)) {
+        return { status: 400, body: { error: "Corpo inválido." } };
+      }
+      // Allowlist: user_id/edital_id/empresa_id/gerado_com_ia não podem vir do cliente
+      // (dava para mover a proposta para a conta de outra pessoa ou para empresa alheia).
+      const patch: Record<string, any> = {};
+      for (const key of PROPOSTA_USER_WRITABLE_FIELDS) {
+        if (Object.prototype.hasOwnProperty.call(body, key)) patch[key] = body[key];
+      }
+      if (patch.status !== undefined && !PROPOSTA_STATUS.has(String(patch.status))) {
+        return { status: 400, body: { error: "status inválido" } };
+      }
+      if (patch.projeto_id) {
+        const projetoId = String(patch.projeto_id);
+        const owned = UUID_RE.test(projetoId)
+          ? await deps.supabase.getProjetoForUser(loaded.ctx.userId, projetoId)
+          : null;
+        if (!owned) return { status: 400, body: { error: "projeto_id inválido ou sem permissão" } };
+      }
+      if (Object.keys(patch).length === 0) {
+        return { status: 400, body: { error: "Nenhum campo editável informado." } };
+      }
+      try {
+        const existing = await deps.supabase.getPropostaForUser(loaded.ctx.userId, id);
+        if (!existing) return { status: 404, body: { error: "Proposta não encontrada." } };
+        const row = await deps.supabase.updatePropostaForUser(loaded.ctx.userId, id, patch);
+        return { status: 200, body: { row } };
+      } catch (e) {
+        return errorResponse(e, "appData.patchProposta");
+      }
     },
 
     async deleteProposta(req) {
@@ -305,7 +371,16 @@ export function buildAppDataUseCases(deps: {
     async patchProfile(req) {
       const loaded = await loadSubscriptionContext(req, guardDeps);
       if (!loaded.ok) return { status: loaded.status, body: loaded.body };
-      const patch = { ...((req as any).body || {}) };
+      const body = (req as any).body;
+      if (!body || typeof body !== "object" || Array.isArray(body)) {
+        return { status: 400, body: { error: "Corpo inválido." } };
+      }
+      // Allowlist: nunca deixar o usuário gravar is_admin, is_blocked, assinatura/Stripe,
+      // referral_code ou user_id (que apontaria o upsert para o perfil de outra pessoa).
+      const patch: Record<string, any> = {};
+      for (const key of PROFILE_USER_WRITABLE_FIELDS) {
+        if (Object.prototype.hasOwnProperty.call(body, key)) patch[key] = body[key];
+      }
       if (patch.user_type !== undefined) {
         patch.user_type = normalizeUserType(patch.user_type);
         if (patch.user_type === "pesquisador") {
@@ -313,8 +388,33 @@ export function buildAppDataUseCases(deps: {
           patch.cnpj = null;
         }
       }
-      const row = await deps.supabase.updateProfile(loaded.ctx.userId, patch);
-      return { status: 200, body: { row } };
+      if (Object.keys(patch).length === 0) {
+        return { status: 400, body: { error: "Nenhum campo editável informado." } };
+      }
+      const current = loaded.ctx.profile || {};
+      if (!current.user_id && patch.data_collection_consent === undefined) {
+        // Linha nascendo agora (ex.: confirmou o e-mail em outro navegador): o consentimento
+        // LGPD do cadastro só existe no user_metadata — sem isso ficava false para sempre.
+        try {
+          const authUser = await deps.supabase.getAuthUserById(loaded.ctx.userId);
+          const meta = (authUser?.user_metadata || {}) as Record<string, unknown>;
+          if (meta.dataCollectionConsent === true) {
+            patch.data_collection_consent = true;
+            patch.consent_version = String(meta.consentVersion || "1.0");
+          }
+        } catch {
+          // metadata opcional
+        }
+      }
+      if (patch.data_collection_consent === true && !current.consent_date && !patch.consent_date) {
+        patch.consent_date = new Date().toISOString();
+      }
+      try {
+        const row = await deps.supabase.updateProfile(loaded.ctx.userId, patch);
+        return { status: 200, body: { row } };
+      } catch (e) {
+        return errorResponse(e, "appData.patchProfile");
+      }
     },
 
     async referralStats(req) {
@@ -735,13 +835,16 @@ export function buildAppDataUseCases(deps: {
             : undefined,
         });
 
+        // Nenhuma seção adaptada (IA fora do ar): não marcar como gerada por IA, senão a
+        // próxima tentativa só reabre a proposta em vez de gerar de novo.
+        const algumaAdaptada = adapted.fieldsAdapted.length > 0;
         let row: any;
         let created = false;
         if (existingRow) {
           row = await deps.supabase.updatePropostaForUser(loaded.ctx.userId, String(existingRow.id), {
             campos_formulario: adapted.campos,
             projeto_id: projetoId,
-            gerado_com_ia: true,
+            gerado_com_ia: algumaAdaptada,
             status: "em_redacao",
             progresso: Math.min(85, 20 + adapted.fieldsAdapted.length * 4),
             proxima_etapa: "Revisar seções adaptadas pela IA ao edital",
@@ -751,7 +854,7 @@ export function buildAppDataUseCases(deps: {
             userId: loaded.ctx.userId,
             editalId,
             campos_formulario: adapted.campos,
-            gerado_com_ia: true,
+            gerado_com_ia: algumaAdaptada,
             projetoId,
             empresaId: projeto.empresa_id ? String(projeto.empresa_id) : null,
           });

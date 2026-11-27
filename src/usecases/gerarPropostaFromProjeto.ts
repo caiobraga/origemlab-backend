@@ -581,7 +581,10 @@ export async function adaptCamposWithAi(deps: {
           ? UNAVAILABLE_PUBLIC_ERROR
           : GENERIC_PUBLIC_ERROR;
       fieldsFailed.push({ field: field.name, error: publicError });
-      if (isOllamaConnectionError(e)) break;
+      // Conexão caiu ou o provedor recusou (modelo indisponível, chave, cota): os demais
+      // campos falhariam igual — não gastar dezenas de chamadas.
+      const msg = e instanceof Error ? e.message : String(e);
+      if (isOllamaConnectionError(e) || /OpenRouter chat 4\d\d/.test(msg)) break;
     }
   }
 

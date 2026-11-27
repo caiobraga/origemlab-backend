@@ -74,6 +74,7 @@ export function buildAuthUseCases(deps: {
     if (sid) {
       const s = deps.sessions.get(sid);
       if (s) {
+        let valid = true;
         if (Date.now() > s.expiresAtMs - 60_000) {
           try {
             const refreshed = await refreshSessionLocked(sid, s.refreshToken);
@@ -82,10 +83,13 @@ export function buildAuthUseCases(deps: {
             if (isSupabaseNetworkError(e)) {
               throw new Error("supabase_unreachable");
             }
-            throw e;
+            // Refresh token revogado/reusado: a sessão do cookie morreu. Descarta e
+            // tenta o Bearer (o navegador pode ter uma sessão Supabase válida).
+            deps.sessions.delete(sid);
+            valid = false;
           }
         }
-        return s.userId;
+        if (valid) return s.userId;
       }
     }
 
@@ -221,7 +225,20 @@ export function buildAuthUseCases(deps: {
       try {
         const sid = getCookie(req, deps.config.auth.cookieName);
         if (sid) {
-          const s = deps.sessions.get(sid);
+          let s = deps.sessions.get(sid);
+          if (s && Date.now() > s.expiresAtMs - 60_000) {
+            // Não anunciar como logado uma sessão cujo refresh já não funciona
+            // (senão o front acha que está logado e toda chamada dá 401).
+            try {
+              const refreshed = await refreshSessionLocked(sid, s.refreshToken);
+              s = { ...s, ...refreshed };
+              deps.sessions.set(sid, s);
+            } catch (e) {
+              if (isSupabaseNetworkError(e)) throw e;
+              deps.sessions.delete(sid);
+              s = null;
+            }
+          }
           if (s) {
             let email = s.email ?? null;
             if (!email && s.accessToken) {

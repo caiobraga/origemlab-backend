@@ -87,7 +87,7 @@ export function loadConfig(): AppConfig {
   const openrouterChatModel =
     readString("OPENROUTER_CHAT_MODEL") ??
     readString("OPENROUTER_MODEL") ??
-    "qwen/qwen-2.5-7b-instruct";
+    "google/gemini-2.5-flash";
   const openrouterEmbedModel = readString("OPENROUTER_EMBED_MODEL") ?? "baai/bge-m3";
   const openrouterEmbedDimensions = readNumber("EMBED_DIMENSIONS", 1024);
   const openrouterTimeoutMs = readNumber("OPENROUTER_TIMEOUT_MS", ollamaTimeoutMs);

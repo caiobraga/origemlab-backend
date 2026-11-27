@@ -9,7 +9,6 @@ import {
   subscriptionRequiredBody,
   type PlanTier,
 } from "../lib/subscriptionEntitlements.js";
-import { mergeProfileWithAuthSubscription } from "../lib/stripeSubscriptionSync.js";
 import { AUTH_UNAVAILABLE_PUBLIC_ERROR } from "../http/errors.js";
 
 export type SubscriptionContext = {
@@ -52,14 +51,20 @@ export async function loadSubscriptionContext(
     };
   }
 
-  const profileRaw = (await deps.supabase.getProfile(userId)) || {};
-  let authUser: { user_metadata?: Record<string, unknown> } | null = null;
-  try {
-    authUser = await deps.supabase.getAuthUserById(userId);
-  } catch {
-    // metadata opcional
+  // Assinatura vem só das colunas de `profiles` (gravadas pelo webhook do Stripe com
+  // service role). Não usar user_metadata: o próprio usuário edita via supabase.auth.updateUser.
+  const profile: Record<string, any> = (await deps.supabase.getProfile(userId)) || {};
+  if (!profile.user_id && !profile.user_type) {
+    // Sem linha em profiles (confirmou o e-mail em outro navegador e o stash local do
+    // cadastro não existe): o tipo escolhido no cadastro só está no user_metadata.
+    try {
+      const authUser = await deps.supabase.getAuthUserById(userId);
+      const t = String((authUser?.user_metadata as Record<string, unknown> | undefined)?.userType || "");
+      if (t) profile.user_type = t === "consultor" || t === "pessoa-empresa" || t === "ambos" ? "consultor" : "pesquisador";
+    } catch {
+      // metadata opcional
+    }
   }
-  const profile = mergeProfileWithAuthSubscription(profileRaw, authUser);
   if (profile.is_blocked) {
     return { ok: false, status: 403, body: { error: "account_blocked", message: "Conta bloqueada." } };
   }

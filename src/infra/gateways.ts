@@ -1084,7 +1084,7 @@ export function buildGateways(config: AppConfig): { stripe: StripeGateway; supab
       }
       const { data, error } = await supabase
         .from("profiles")
-        .upsert({ user_id: userId, ...normalized }, { onConflict: "user_id" })
+        .upsert({ ...normalized, user_id: userId }, { onConflict: "user_id" })
         .select("*")
         .maybeSingle();
       if (error) throw new Error(error.message);
