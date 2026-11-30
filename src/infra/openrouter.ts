@@ -218,3 +218,88 @@ export async function openRouterEmbedOne(
   const rows = await openRouterEmbed(input, config);
   return rows[0] || [];
 }
+
+// ---------------------------------------------------------------------------
+// Tool calling (assistente): o modelo pede ferramentas, o backend executa e devolve.
+
+export type ToolDefinition = {
+  type: "function";
+  function: { name: string; description: string; parameters: Record<string, unknown> };
+};
+
+export type ToolCall = { id: string; type: "function"; function: { name: string; arguments: string } };
+
+export type ToolChatMessage =
+  | { role: "system" | "user"; content: string }
+  | { role: "assistant"; content: string | null; tool_calls?: ToolCall[] }
+  | { role: "tool"; tool_call_id: string; content: string };
+
+export type ToolChatResult = OpenRouterChatResult & { toolCalls: ToolCall[] };
+
+/** Uma rodada de chat com ferramentas disponíveis. Quem chama executa `toolCalls` e chama de novo. */
+export async function openRouterChatTools(
+  messages: ToolChatMessage[],
+  tools: ToolDefinition[],
+  options: OpenRouterChatOptions & { toolChoice?: "auto" | "none" } = {},
+  config?: Partial<OpenRouterConfig>,
+): Promise<ToolChatResult> {
+  const cfg = loadOpenRouterConfig(config);
+  const timeoutMs = options.timeoutMs ?? cfg.timeoutMs;
+  const model = options.model ?? cfg.chatModel;
+  const controller = new AbortController();
+  const t = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    const res = await fetch(`${OPENROUTER_BASE_URL}/chat/completions`, {
+      method: "POST",
+      headers: buildHeaders(cfg),
+      body: JSON.stringify({
+        model,
+        messages,
+        temperature: options.temperature ?? 0.3,
+        max_tokens: options.maxTokens ?? 4000,
+        ...(tools.length ? { tools, tool_choice: options.toolChoice ?? "auto" } : {}),
+        usage: { include: true },
+      }),
+      signal: controller.signal,
+    });
+    const text = await res.text();
+    if (!res.ok) {
+      throw new Error(`OpenRouter chat ${res.status}: ${text.slice(0, 800)}`);
+    }
+    const json = JSON.parse(text) as {
+      model?: string;
+      choices?: Array<{
+        message?: { content?: string | null; tool_calls?: ToolCall[] };
+        finish_reason?: string;
+      }>;
+      usage?: {
+        prompt_tokens?: number;
+        completion_tokens?: number;
+        prompt_tokens_details?: { cached_tokens?: number };
+      };
+    };
+    const msg = json.choices?.[0]?.message;
+    const u = json.usage;
+    return {
+      content: String(msg?.content || "").trim(),
+      toolCalls: Array.isArray(msg?.tool_calls) ? msg!.tool_calls!.filter((c) => c?.function?.name) : [],
+      model: String(json.model || model),
+      usage: u
+        ? {
+            promptTokens: Number(u.prompt_tokens) || 0,
+            completionTokens: Number(u.completion_tokens) || 0,
+            cachedTokens: Number(u.prompt_tokens_details?.cached_tokens) || 0,
+          }
+        : null,
+      finishReason: json.choices?.[0]?.finish_reason ?? null,
+    };
+  } catch (e) {
+    const name = e instanceof Error ? e.name : "";
+    if (name === "AbortError") {
+      throw new Error(`OpenRouter chat timeout após ${Math.round(timeoutMs / 1000)}s`);
+    }
+    throw e instanceof Error ? e : new Error(String(e));
+  } finally {
+    clearTimeout(t);
+  }
+}

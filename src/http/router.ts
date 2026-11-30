@@ -3,7 +3,7 @@ import type { AppConfig } from "../config.js";
 import { probeOllama } from "../infra/ollamaHealth.js";
 import { ensureOllamaFromConfig, getResolvedOllamaFastModel, getResolvedOllamaModel } from "../infra/ollamaResolve.js";
 import { asyncRoute } from "./errors.js";
-import { curriculumPdfUpload } from "./pdfUpload.js";
+import { assistenteDocUpload, curriculumPdfUpload } from "./pdfUpload.js";
 
 import type { StripeBillingUseCases } from "../usecases/stripeBilling.js";
 import type { StripeWebhookUseCase } from "../usecases/stripeWebhook.js";
@@ -66,7 +66,39 @@ export function buildRouter(deps: {
     }),
   );
 
+  router.post(
+    "/api/assistente/conversas/:id/fontes",
+    assistenteDocUpload.single("file"),
+    asyncRoute(async (req, res) => {
+      const out = await deps.app.assistente.uploadFonte(req);
+      res.status(out.status).json(out.body);
+    }),
+  );
+
   router.use(express.json({ limit: "2mb" }));
+
+  // Assistente IA (aba própria)
+  const assistenteRotas: Array<["get" | "post" | "patch" | "delete", string, keyof AppDataUseCases["assistente"]]> = [
+    ["get", "/api/assistente/conversas", "listConversas"],
+    ["post", "/api/assistente/conversas", "createConversa"],
+    ["get", "/api/assistente/conversas/:id", "getConversa"],
+    ["patch", "/api/assistente/conversas/:id", "patchConversa"],
+    ["delete", "/api/assistente/conversas/:id", "deleteConversa"],
+    ["post", "/api/assistente/conversas/:id/mensagens", "enviarMensagem"],
+    ["post", "/api/assistente/conversas/:id/fontes/edital", "addEditalFonte"],
+    ["post", "/api/assistente/conversas/:id/notas", "addNota"],
+    ["patch", "/api/assistente/fontes/:id", "patchFonte"],
+    ["delete", "/api/assistente/fontes/:id", "deleteFonte"],
+  ];
+  for (const [method, path, action] of assistenteRotas) {
+    router[method](
+      path,
+      asyncRoute(async (req, res) => {
+        const out = await deps.app.assistente[action](req);
+        res.status(out.status).json(out.body);
+      }),
+    );
+  }
 
   router.get(
     "/api/lattes/:id",

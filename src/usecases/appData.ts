@@ -3,6 +3,8 @@ import type { AppConfig } from "../config.js";
 import type { SupabaseGateway } from "../infra/gateways.js";
 import type { AuthUseCases } from "./auth.js";
 import { handleEditalChat } from "./editalChat.js";
+import { buildAssistenteUseCases, type AssistenteUseCases } from "./assistente.js";
+import { buildAssistenteRepo } from "../infra/assistenteRepo.js";
 import { obterLeituraDinamica } from "./editalLeitura.js";
 import { camposFaltando, perfilFromProfileRow } from "../lib/perfilElegibilidade.js";
 import {
@@ -105,6 +107,8 @@ export type AppDataUseCases = {
   gerarPropostaFromPerfil(req: Request, res?: Response): Promise<{ status: number; body: any }>;
   extractProjetoFromPdf(req: Request): Promise<{ status: number; body: any }>;
   draftProjetoConteudo(req: Request): Promise<{ status: number; body: any }>;
+  /** Assistente IA (aba própria, estilo NotebookLM): conversas, mensagens e fontes. */
+  assistente: { [K in keyof AssistenteUseCases]: (req: Request) => Promise<{ status: number; body: any }> };
 };
 
 function normalizeUserType(raw: unknown): "pesquisador" | "consultor" {
@@ -124,7 +128,25 @@ export function buildAppDataUseCases(deps: {
     enforce: deps.config.subscriptionEnforce,
   };
 
+  const assistenteUc = buildAssistenteUseCases({
+    config: deps.config,
+    supabase: deps.supabase,
+    repo: buildAssistenteRepo(deps.config),
+  });
+  const assistente = Object.fromEntries(
+    (Object.keys(assistenteUc) as Array<keyof AssistenteUseCases>).map((k) => [
+      k,
+      async (req: Request) => {
+        const loaded = await requireProSubscription(req, guardDeps, "edital_chat");
+        if (!loaded.ok) return { status: loaded.status, body: loaded.body };
+        return assistenteUc[k](req, { userId: loaded.ctx.userId, profile: loaded.ctx.profile });
+      },
+    ]),
+  ) as AppDataUseCases["assistente"];
+
   return {
+    assistente,
+
     async listEditais(req) {
       const loaded = await loadSubscriptionContext(req, guardDeps);
       if (!loaded.ok) return { status: loaded.status, body: loaded.body };
