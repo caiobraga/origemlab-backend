@@ -278,6 +278,15 @@ export function buildRouter(deps: {
   );
 
   router.post(
+    "/api/propostas/gerar-do-perfil",
+    asyncRoute(async (req, res) => {
+      const out = await deps.app.gerarPropostaFromPerfil(req, res);
+      if (out.status === 0) return; // NDJSON já enviado
+      res.status(out.status).json(out.body);
+    }),
+  );
+
+  router.post(
     "/api/projetos/extrair-pdf",
     curriculumPdfUpload.single("file"),
     asyncRoute(async (req, res) => {

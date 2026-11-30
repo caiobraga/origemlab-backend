@@ -458,6 +458,7 @@ function buildAdaptPrompt(input: {
   projetoBlock: string;
   editalBlock: string;
   seedText: string;
+  perfilBlock?: string;
 }): string {
   const limits = input.field.wordLimit
     ? `Limite: no máximo ${input.field.wordLimit} palavras.`
@@ -480,6 +481,9 @@ function buildAdaptPrompt(input: {
     "=== EDITAL (referência de adaptação) ===",
     input.editalBlock || "(sem resumo estruturado)",
     "",
+    input.perfilBlock
+      ? `=== PROPONENTE (perfil e currículo — use para dados da equipe, instituição e experiência) ===\n${input.perfilBlock}\n`
+      : "",
     input.seedText
       ? `=== RASCUNHO INICIAL (opcional — melhore/adapte; não ignore o edital) ===\n${input.seedText}`
       : "",
@@ -524,6 +528,9 @@ export function getAdaptFieldsTotal(): number {
   return ADAPT_FIELDS.length;
 }
 
+/** Seções escritas em paralelo (cada uma é uma chamada independente ao modelo). */
+const ADAPT_CONCURRENCY = 4;
+
 /** Adapta campos narrativos do formulário com IA (projeto + edital), campo a campo. */
 export async function adaptCamposWithAi(deps: {
   config: AppConfig;
@@ -531,61 +538,77 @@ export async function adaptCamposWithAi(deps: {
   projeto: any;
   editalId: string;
   seed: Record<string, any>;
+  /** Resumo do edital já montado (senão usa o resumo estruturado do banco). */
+  editalBlock?: string;
+  /** Dados do proponente, quando a proposta é escrita a partir do perfil. */
+  perfilBlock?: string;
+  /** Campos que o chamador preenche sem IA (ex.: referências vindas da busca na internet). */
+  skipPaths?: string[];
   onProgress?: (p: AdaptProgress) => void | Promise<void>;
 }): Promise<GerarPropostaFromProjetoResult> {
   const projetoBlock = flattenProjetoForPrompt(deps.projeto);
-  const ctx = await deps.supabase.fetchAiFieldContext({ editalId: deps.editalId });
-  const editalBlock = String(ctx.editalSummary || "").slice(0, 3500);
+  let editalBlock = String(deps.editalBlock || "").trim();
+  if (!editalBlock) {
+    const ctx = await deps.supabase.fetchAiFieldContext({ editalId: deps.editalId });
+    editalBlock = String(ctx.editalSummary || "").slice(0, 3500);
+  }
 
   const campos = JSON.parse(JSON.stringify(deps.seed)) as Record<string, any>;
-  const fieldsAdapted: string[] = [];
+  const resultados = new Map<string, string>();
   const fieldsFailed: Array<{ field: string; error: string }> = [];
-  const total = ADAPT_FIELDS.length;
+  const fields = ADAPT_FIELDS.filter((f) => !deps.skipPaths?.includes(f.path));
+  const total = fields.length;
+  let next = 0;
+  let done = 0;
+  let stop = false;
 
-  for (let i = 0; i < ADAPT_FIELDS.length; i++) {
-    const field = ADAPT_FIELDS[i]!;
-    await deps.onProgress?.({
-      current: i + 1,
-      total,
-      field: field.name,
-    });
-
-    const seedVal = getByPath(campos, field.path);
-    const seedText =
-      field.asObjetivosEspecificos && Array.isArray(seedVal)
-        ? seedVal.map((o: any, idx: number) => `${idx + 1}. ${o?.descricao || ""}`).join("\n")
-        : String(seedVal || "").trim();
-
-    try {
-      const llmOpts = await resolveFieldLlmOptions(deps.config, {
-        word_limit: field.wordLimit,
-        char_limit: null,
-      });
-      const raw = await ollamaChatGenerate(
-        deps.config,
-        buildAdaptPrompt({ field, projetoBlock, editalBlock, seedText }),
-        llmOpts,
-      );
-      if (String(raw || "").trim()) {
-        applyFieldValue(campos, field, raw);
-        fieldsAdapted.push(field.name);
-      } else {
-        fieldsFailed.push({ field: field.name, error: "IA retornou vazio" });
+  const worker = async () => {
+    while (!stop && next < fields.length) {
+      const field = fields[next++]!;
+      const seedVal = getByPath(deps.seed, field.path);
+      const seedText =
+        field.asObjetivosEspecificos && Array.isArray(seedVal)
+          ? seedVal.map((o: any, idx: number) => `${idx + 1}. ${o?.descricao || ""}`).join("\n")
+          : String(seedVal || "").trim();
+      try {
+        const llmOpts = await resolveFieldLlmOptions(deps.config, {
+          word_limit: field.wordLimit,
+          char_limit: null,
+        });
+        const raw = await ollamaChatGenerate(
+          deps.config,
+          buildAdaptPrompt({ field, projetoBlock, editalBlock, seedText, perfilBlock: deps.perfilBlock }),
+          llmOpts,
+        );
+        if (String(raw || "").trim()) resultados.set(field.path, raw);
+        else fieldsFailed.push({ field: field.name, error: "IA retornou vazio" });
+      } catch (e) {
+        // `fields_failed` vai para o cliente: só mensagens públicas (detalhe técnico fica no log).
+        console.warn(`[gerarPropostaFromProjeto] campo "${field.name}":`, e instanceof Error ? e.message : e);
+        const publicError = isAiTimeoutError(e)
+          ? AI_TIMEOUT_PUBLIC_ERROR
+          : isOllamaConnectionError(e)
+            ? UNAVAILABLE_PUBLIC_ERROR
+            : GENERIC_PUBLIC_ERROR;
+        fieldsFailed.push({ field: field.name, error: publicError });
+        // Conexão caiu ou o provedor recusou (modelo indisponível, chave, cota): os demais
+        // campos falhariam igual — não gastar dezenas de chamadas.
+        const msg = e instanceof Error ? e.message : String(e);
+        if (isOllamaConnectionError(e) || /OpenRouter chat 4\d\d/.test(msg)) stop = true;
       }
-    } catch (e) {
-      // `fields_failed` vai para o cliente: só mensagens públicas (detalhe técnico fica no log).
-      console.warn(`[gerarPropostaFromProjeto] campo "${field.name}":`, e instanceof Error ? e.message : e);
-      const publicError = isAiTimeoutError(e)
-        ? AI_TIMEOUT_PUBLIC_ERROR
-        : isOllamaConnectionError(e)
-          ? UNAVAILABLE_PUBLIC_ERROR
-          : GENERIC_PUBLIC_ERROR;
-      fieldsFailed.push({ field: field.name, error: publicError });
-      // Conexão caiu ou o provedor recusou (modelo indisponível, chave, cota): os demais
-      // campos falhariam igual — não gastar dezenas de chamadas.
-      const msg = e instanceof Error ? e.message : String(e);
-      if (isOllamaConnectionError(e) || /OpenRouter chat 4\d\d/.test(msg)) break;
+      done += 1;
+      await deps.onProgress?.({ current: done, total, field: field.name });
     }
+  };
+  await Promise.all(Array.from({ length: ADAPT_CONCURRENCY }, () => worker()));
+
+  // Aplica na ordem do formulário (o título também alimenta detalhamento_projeto.titulo).
+  const fieldsAdapted: string[] = [];
+  for (const field of ADAPT_FIELDS) {
+    const raw = resultados.get(field.path);
+    if (raw == null) continue;
+    applyFieldValue(campos, field, raw);
+    fieldsAdapted.push(field.name);
   }
 
   return { campos, fieldsAdapted, fieldsFailed };

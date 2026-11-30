@@ -14,6 +14,11 @@ import {
   getAdaptFieldsTotal,
   seedCamposFromProjeto,
 } from "./gerarPropostaFromProjeto.js";
+import {
+  conceberProjetoDoPerfil,
+  preencherIdentificacao,
+  referenciasComoTexto,
+} from "./gerarPropostaFromPerfil.js";
 import { aiErrorResponse, errorResponse } from "../http/errors.js";
 import { CRITERIOS_SELECAO_RESUMO } from "../lib/editalCriterios.js";
 import { extractTextFromPdfBuffer } from "../lib/lattesPdfParser.js";
@@ -97,6 +102,7 @@ export type AppDataUseCases = {
   matchProjetoEditais(req: Request): Promise<{ status: number; body: any }>;
   /** status 0 = resposta já enviada via stream NDJSON */
   gerarPropostaFromProjeto(req: Request, res?: Response): Promise<{ status: number; body: any }>;
+  gerarPropostaFromPerfil(req: Request, res?: Response): Promise<{ status: number; body: any }>;
   extractProjetoFromPdf(req: Request): Promise<{ status: number; body: any }>;
   draftProjetoConteudo(req: Request): Promise<{ status: number; body: any }>;
 };
@@ -738,6 +744,164 @@ export function buildAppDataUseCases(deps: {
         const msg = e instanceof Error ? e.message : "Erro ao buscar editais";
         const status = /não encontrado/i.test(msg) ? 404 : 500;
         return errorResponse(e, "appData.matchProjetoEditais", status);
+      }
+    },
+
+    /** Proposta do zero: perfil + edital (+ projetos e referências da internet) → todas as seções. */
+    async gerarPropostaFromPerfil(req, res) {
+      const loaded = await requireProSubscription(req, guardDeps, "propostas");
+      if (!loaded.ok) return { status: loaded.status, body: loaded.body };
+      const ai = await requireProSubscription(req, guardDeps, "ai_proposal");
+      if (!ai.ok) return { status: ai.status, body: ai.body };
+
+      const body = (req as any).body || {};
+      const editalId = String(body.edital_id || body.editalId || "").trim();
+      const force = Boolean(body.force);
+      const stream = Boolean(body.stream) && !!res;
+      if (!UUID_RE.test(editalId)) return { status: 400, body: { error: "edital_id inválido" } };
+
+      const userType = normalizeUserType(loaded.ctx.profile?.user_type);
+      let empresaId: string | null = String(body.empresa_id || body.empresaId || "").trim() || null;
+      if (userType === "pesquisador") empresaId = null;
+      let empresa: any = null;
+      if (empresaId) {
+        empresa = await deps.supabase.getEmpresaForUser(loaded.ctx.userId, empresaId);
+        if (!empresa) return { status: 400, body: { error: "empresa_id inválido ou sem permissão" } };
+      }
+
+      const existing = await deps.supabase.adminListPropostas({
+        limit: 1,
+        offset: 0,
+        userId: loaded.ctx.userId,
+        editalId,
+      });
+      const existingMeta = existing.rows?.[0] || null;
+      const existingRow: any = existingMeta
+        ? await deps.supabase.getPropostaForUser(loaded.ctx.userId, String(existingMeta.id))
+        : null;
+      if (existingRow && !force) {
+        const d = existingRow.campos_formulario?.detalhamento_projeto || {};
+        const preenchidos = [
+          d.resumo_publicavel,
+          d.caracterizacao_problema,
+          d.objetivo_geral,
+          d.detalhamento_projeto,
+          d.beneficios_resultados_esperados,
+        ].filter((t) => String(t || "").trim().length > 40).length;
+        if (preenchidos >= 2) {
+          return {
+            status: 200,
+            body: {
+              row: existingRow,
+              created: false,
+              adapted: false,
+              message: "Você já tem uma proposta para este edital — abrindo para revisar.",
+            },
+          };
+        }
+      }
+
+      const writeNdjson = (obj: Record<string, unknown>) => {
+        if (!res || res.writableEnded) return;
+        res.write(`${JSON.stringify(obj)}\n`);
+      };
+      const pularIa = ["detalhamento_projeto.referencias"];
+      const total = getAdaptFieldsTotal() - pularIa.length + 1;
+      if (stream && res) {
+        res.status(200);
+        res.setHeader("Content-Type", "application/x-ndjson; charset=utf-8");
+        res.setHeader("Cache-Control", "no-cache, no-transform");
+        res.setHeader("X-Accel-Buffering", "no");
+        if (typeof (res as any).flushHeaders === "function") (res as any).flushHeaders();
+        writeNdjson({ type: "start", total });
+        writeNdjson({ type: "progress", current: 0, total, field: "Lendo o edital e o seu perfil" });
+      }
+
+      try {
+        const conceito = await conceberProjetoDoPerfil({
+          config: deps.config,
+          supabase: deps.supabase,
+          userId: loaded.ctx.userId,
+          editalId,
+          profile: loaded.ctx.profile,
+          empresa,
+        });
+        if (stream) writeNdjson({ type: "progress", current: 1, total, field: "Ideia do projeto definida" });
+
+        const authUser = await deps.supabase.getAuthUserById(loaded.ctx.userId).catch(() => null);
+        const seed = preencherIdentificacao(seedCamposFromProjeto(conceito.projeto), {
+          profile: loaded.ctx.profile,
+          email: authUser?.email ?? null,
+          empresa,
+        });
+        const adapted = await adaptCamposWithAi({
+          config: deps.config,
+          supabase: deps.supabase,
+          projeto: conceito.projeto,
+          editalId,
+          seed,
+          editalBlock: conceito.editalBlock,
+          perfilBlock: conceito.perfilBlock,
+          skipPaths: pularIa,
+          onProgress: stream
+            ? async (p) => {
+                writeNdjson({ type: "progress", current: p.current + 1, total, field: p.field });
+              }
+            : undefined,
+        });
+        const campos = adapted.campos;
+        campos.detalhamento_projeto.referencias = referenciasComoTexto(conceito.referencias);
+
+        const algumaAdaptada = adapted.fieldsAdapted.length > 0;
+        const meta = {
+          status: "em_redacao",
+          progresso: Math.min(85, 20 + adapted.fieldsAdapted.length * 3),
+          proxima_etapa: "Revisar a proposta escrita pela IA e completar os marcadores [inserir …]",
+        };
+        let row: any;
+        let created = false;
+        if (existingRow) {
+          row = await deps.supabase.updatePropostaForUser(loaded.ctx.userId, String(existingRow.id), {
+            campos_formulario: campos,
+            gerado_com_ia: algumaAdaptada,
+            ...meta,
+          });
+        } else {
+          row = await deps.supabase.createProposta({
+            userId: loaded.ctx.userId,
+            editalId,
+            campos_formulario: campos,
+            gerado_com_ia: algumaAdaptada,
+            projetoId: null,
+            empresaId,
+          });
+          created = true;
+          row = await deps.supabase.updatePropostaForUser(loaded.ctx.userId, String(row.id), meta);
+        }
+        const full = await deps.supabase.getPropostaForUser(loaded.ctx.userId, String(row.id));
+        const out = {
+          row: full || row,
+          created,
+          adapted: true,
+          fields_adapted: adapted.fieldsAdapted,
+          fields_failed: adapted.fieldsFailed,
+          referencias: conceito.referencias.length,
+        };
+        if (stream) {
+          writeNdjson({ type: "done", ...out });
+          res!.end();
+          return { status: 0, body: null };
+        }
+        return { status: 200, body: out };
+      } catch (e) {
+        const out = aiErrorResponse(e, "appData.gerarPropostaFromPerfil");
+        if (stream) {
+          const { error, message } = out.body;
+          writeNdjson({ type: "error", error: message ?? error, ...(message ? { code: error } : {}) });
+          res!.end();
+          return { status: 0, body: null };
+        }
+        return out;
       }
     },
 
