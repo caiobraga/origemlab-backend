@@ -9,8 +9,38 @@ export type AssistenteConversa = {
   user_id: string;
   titulo: string;
   pesquisa_web: boolean;
+  /** Rascunho do projeto em escrita (fluxo "Escrever projeto"); null fora do fluxo. */
+  rascunho: Rascunho | null;
   criado_em: string;
   atualizado_em: string;
+};
+
+export type RascunhoSecao = {
+  id: string;
+  titulo: string;
+  orientacao?: string | null;
+  limite_caracteres?: number | null;
+  /** Campo de Meus Projetos onde a seção entra ao salvar (ex.: resumo_executivo). */
+  campo?: string | null;
+  texto: string;
+  status: "pendente" | "escrita" | "revisada";
+};
+
+export type Rascunho = {
+  titulo: string;
+  edital_id?: string | null;
+  edital_titulo?: string | null;
+  secoes: RascunhoSecao[];
+  projeto_id?: string | null;
+  proposta_id?: string | null;
+};
+
+export type AssistenteMemoria = {
+  id: string;
+  texto: string;
+  origem: "ia" | "feedback" | "usuario";
+  conversa_id: string | null;
+  criado_em: string;
 };
 
 export type AssistenteMensagem = {
@@ -19,10 +49,11 @@ export type AssistenteMensagem = {
   role: "user" | "assistant";
   content: string;
   metadata: Record<string, any>;
+  feedback?: number | null;
   criado_em: string;
 };
 
-export type FonteTipo = "upload" | "edital" | "nota";
+export type FonteTipo = "upload" | "edital" | "nota" | "projeto" | "web";
 
 export type AssistenteFonte = {
   id: string;
@@ -33,6 +64,8 @@ export type AssistenteFonte = {
   arquivo_nome: string | null;
   mime: string | null;
   edital_id: string | null;
+  projeto_id: string | null;
+  url: string | null;
   conteudo: string | null;
   caracteres: number;
   ativa: boolean;
@@ -42,7 +75,7 @@ export type AssistenteFonte = {
 /** Fonte sem o texto (para listar no painel). */
 export type AssistenteFonteResumo = Omit<AssistenteFonte, "conteudo" | "user_id">;
 
-const FONTE_RESUMO_COLS = "id,conversa_id,tipo,titulo,arquivo_nome,mime,edital_id,caracteres,ativa,criado_em";
+const FONTE_RESUMO_COLS = "id,conversa_id,tipo,titulo,arquivo_nome,mime,edital_id,projeto_id,url,caracteres,ativa,criado_em";
 
 export type AssistenteRepo = {
   listConversas(userId: string, limit?: number): Promise<AssistenteConversa[]>;
@@ -51,7 +84,7 @@ export type AssistenteRepo = {
   updateConversa(
     userId: string,
     id: string,
-    patch: Partial<Pick<AssistenteConversa, "titulo" | "pesquisa_web">> & { touch?: boolean },
+    patch: Partial<Pick<AssistenteConversa, "titulo" | "pesquisa_web" | "rascunho">> & { touch?: boolean },
   ): Promise<AssistenteConversa | null>;
   deleteConversa(userId: string, id: string): Promise<void>;
   listMensagens(conversaId: string, limit?: number): Promise<AssistenteMensagem[]>;
@@ -61,6 +94,16 @@ export type AssistenteRepo = {
     content: string;
     metadata?: Record<string, any>;
   }): Promise<AssistenteMensagem>;
+  getMensagem(id: string): Promise<AssistenteMensagem | null>;
+  setFeedback(id: string, feedback: number | null): Promise<void>;
+  listMemoria(userId: string, limit?: number): Promise<AssistenteMemoria[]>;
+  insertMemoria(input: {
+    user_id: string;
+    texto: string;
+    origem: AssistenteMemoria["origem"];
+    conversa_id?: string | null;
+  }): Promise<AssistenteMemoria>;
+  deleteMemoria(userId: string, id: string): Promise<void>;
   listFontes(userId: string, conversaId: string): Promise<AssistenteFonteResumo[]>;
   /** Fontes ativas com texto (uploads/notas) — editais vêm só com edital_id. */
   listFontesAtivasComTexto(userId: string, conversaId: string): Promise<AssistenteFonte[]>;
@@ -72,6 +115,8 @@ export type AssistenteRepo = {
     arquivo_nome?: string | null;
     mime?: string | null;
     edital_id?: string | null;
+    projeto_id?: string | null;
+    url?: string | null;
     conteudo?: string | null;
   }): Promise<AssistenteFonteResumo>;
   updateFonte(
@@ -144,6 +189,7 @@ export function buildAssistenteRepo(config: AppConfig): AssistenteRepo {
       const row: Record<string, any> = {};
       if (patch.titulo !== undefined) row.titulo = String(patch.titulo).slice(0, 120);
       if (patch.pesquisa_web !== undefined) row.pesquisa_web = Boolean(patch.pesquisa_web);
+      if (patch.rascunho !== undefined) row.rascunho = patch.rascunho;
       if (patch.touch || Object.keys(row).length) row.atualizado_em = new Date().toISOString();
       const { data, error } = await db()
         .from("assistente_conversas")
@@ -183,6 +229,48 @@ export function buildAssistenteRepo(config: AppConfig): AssistenteRepo {
       return data as AssistenteMensagem;
     },
 
+    async getMensagem(id) {
+      const { data, error } = await db().from("assistente_mensagens").select("*").eq("id", id).maybeSingle();
+      fail(error);
+      return (data as AssistenteMensagem) || null;
+    },
+
+    async setFeedback(id, feedback) {
+      const { error } = await db().from("assistente_mensagens").update({ feedback }).eq("id", id);
+      fail(error);
+    },
+
+    async listMemoria(userId, limit = 60) {
+      const { data, error } = await db()
+        .from("assistente_memoria")
+        .select("id,texto,origem,conversa_id,criado_em")
+        .eq("user_id", userId)
+        .order("criado_em", { ascending: false })
+        .limit(limit);
+      fail(error);
+      return (data || []) as AssistenteMemoria[];
+    },
+
+    async insertMemoria(input) {
+      const { data, error } = await db()
+        .from("assistente_memoria")
+        .insert({
+          user_id: input.user_id,
+          texto: input.texto.slice(0, 500),
+          origem: input.origem,
+          conversa_id: input.conversa_id ?? null,
+        })
+        .select("id,texto,origem,conversa_id,criado_em")
+        .single();
+      fail(error);
+      return data as AssistenteMemoria;
+    },
+
+    async deleteMemoria(userId, id) {
+      const { error } = await db().from("assistente_memoria").delete().eq("id", id).eq("user_id", userId);
+      fail(error);
+    },
+
     async listFontes(userId, conversaId) {
       const { data, error } = await db()
         .from("assistente_fontes")
@@ -218,6 +306,8 @@ export function buildAssistenteRepo(config: AppConfig): AssistenteRepo {
           arquivo_nome: input.arquivo_nome ?? null,
           mime: input.mime ?? null,
           edital_id: input.edital_id ?? null,
+          projeto_id: input.projeto_id ?? null,
+          url: input.url ?? null,
           conteudo,
           caracteres: conteudo ? conteudo.length : 0,
         })

@@ -89,6 +89,13 @@ export function buildRouter(deps: {
     ["post", "/api/assistente/conversas/:id/notas", "addNota"],
     ["patch", "/api/assistente/fontes/:id", "patchFonte"],
     ["delete", "/api/assistente/fontes/:id", "deleteFonte"],
+    ["post", "/api/assistente/conversas/:id/fontes/projeto", "addProjetoFonte"],
+    ["post", "/api/assistente/conversas/:id/fontes/web", "addWebFonte"],
+    ["post", "/api/assistente/web/buscar", "buscarWeb"],
+    ["get", "/api/assistente/memoria", "listMemoria"],
+    ["post", "/api/assistente/memoria", "addMemoria"],
+    ["delete", "/api/assistente/memoria/:id", "deleteMemoria"],
+    ["post", "/api/assistente/mensagens/:id/feedback", "feedbackMensagem"],
   ];
   for (const [method, path, action] of assistenteRotas) {
     router[method](
