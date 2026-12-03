@@ -28,7 +28,7 @@ const LIMIT = Number(opt("--limit") || 0) || Infinity;
 const ONLY = opt("--only");
 const OUT = opt("--out");
 const CONCURRENCY = Math.max(1, Number(opt("--concurrency") || 4));
-// gemini-2.5-flash (US$ por token)
+// gemini-3.5-flash-lite (US$ por token)
 const PRICE_IN = 0.3 / 1e6;
 const PRICE_OUT = 2.5 / 1e6;
 

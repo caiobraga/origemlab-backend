@@ -12,7 +12,7 @@ import { perfilFromProfileRow, perfilParaPrompt } from "../lib/perfilElegibilida
  * Editais têm ~15–40 mil tokens (máx. ~100 mil): cabem com folga no contexto de 1M do Gemini.
  */
 
-export const EDITAL_CHAT_MODEL_DEFAULT = "google/gemini-2.5-flash";
+export const EDITAL_CHAT_MODEL_DEFAULT = "google/gemini-3.5-flash-lite";
 /** ~300 mil tokens. Acima disso cortamos os anexos maiores (raro: o maior edital tem ~385 mil caracteres). */
 export const EDITAL_FONTES_MAX_CHARS = 1_200_000;
 
